@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Chrome Stream</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #141924;
+    --line: #232b3a;
+    --text: #e8edf7;
+    --dim: #8b97ad;
+    --accent: #4da3ff;
+    --ok: #3ddc84;
+    --warn: #ffb020;
+    --bad: #ff5c5c;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  #app { display: flex; flex-direction: column; height: 100%; }
+
+  /* ---- top bar ---- */
+  header {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 12px; background: var(--panel);
+    border-bottom: 1px solid var(--line); flex: 0 0 auto;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bad); flex: 0 0 auto; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  #meta { min-width: 0; flex: 1 1 auto; }
+  #title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #url { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #badge {
+    font-size: 11px; font-weight: 700; letter-spacing: .06em;
+    padding: 5px 10px; border-radius: 999px; background: #1d2534; color: var(--dim);
+    flex: 0 0 auto;
+  }
+  #badge.AI_RUNNING { background: rgba(77,163,255,.16); color: var(--accent); }
+  #badge.COUNTDOWN { background: rgba(255,176,32,.16); color: var(--warn); }
+  #badge.DONE { background: rgba(61,220,132,.16); color: var(--ok); }
+  #badge.TAKEOVER { background: rgba(255,92,92,.16); color: var(--bad); }
+
+  /* ---- stage ---- */
+  #stage {
+    position: relative; flex: 1 1 auto; display: flex;
+    align-items: center; justify-content: center; background: #05070b;
+    overflow: hidden;
+  }
+  #screen {
+    max-width: 100%; max-height: 100%; width: auto; height: auto;
+    display: block; cursor: crosshair; outline: none;
+    image-rendering: -webkit-optimize-contrast;
+  }
+  #hint {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--dim); font-size: 15px; text-align: center; padding: 24px;
+    pointer-events: none; transition: opacity .3s;
+  }
+  #hint.gone { opacity: 0; }
+
+  /* ---- Step 2 control-plane status banner ---- */
+  #cpbanner {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 6px 12px; background: #101521; border-bottom: 1px solid var(--line);
+    font-size: 12px; flex: 0 0 auto;
+  }
+  #cp_state {
+    font-weight: 700; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px;
+    background: rgba(61,220,132,.16); color: var(--ok);
+  }
+  #cp_state.PAUSED_HARD { background: rgba(255,176,32,.16); color: var(--warn); }
+  #cp_state.HUMAN_TAKEOVER { background: rgba(255,92,92,.16); color: var(--bad); }
+  #cp_reason { color: var(--warn); }
+  #cp_domain { color: var(--dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #cp_msg { color: var(--dim); margin-left: auto; }
+  #cp_mode {
+    font-weight: 700; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px;
+    background: rgba(77,163,255,.16); color: var(--accent);
+  }
+  #cp_mode.MANUAL { background: rgba(255,176,32,.16); color: var(--warn); }
+  #cp_mode.COPILOT { background: rgba(61,220,132,.16); color: var(--ok); }
+
+  /* ---- Step 7: co-pilot proposal card ---- */
+  #cp_card {
+    display: none; flex-direction: column; gap: 8px; padding: 10px 12px;
+    background: #101521; border-bottom: 1px solid var(--line); flex: 0 0 auto;
+  }
+  #cp_card.show { display: flex; }
+  #cp_card_head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #cp_card_title { font-weight: 700; color: var(--warn); letter-spacing: .04em; }
+  #cp_card_action, #cp_card_target, #cp_card_domain {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    background: #1d2534; border-radius: 6px; padding: 2px 7px;
+  }
+  #cp_card_target { color: var(--accent); }
+  #cp_card_domain { color: var(--dim); }
+  #cp_card_reason { font-size: 12px; color: var(--text); }
+  #cp_card_body { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start; }
+  #cp_card_shot {
+    max-width: 320px; max-height: 180px; border: 2px solid rgba(255,92,92,.55);
+    border-radius: 8px; background: #0b0f18; object-fit: contain;
+  }
+  #cp_card_actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #cp_card_msg { font-size: 12px; color: var(--dim); }
+
+  /* ---- bottom bar ---- */
+  footer {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--line);
+    flex: 0 0 auto;
+  }
+  button {
+    font: inherit; font-size: 13px; color: var(--text); background: #1d2534;
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 11px;
+    cursor: pointer; white-space: nowrap;
+  }
+  button:hover { background: #263042; }
+  button:active { transform: translateY(1px); }
+  button.primary { background: rgba(77,163,255,.18); border-color: rgba(77,163,255,.5); color: #cfe6ff; }
+  button.danger { background: rgba(255,92,92,.14); border-color: rgba(255,92,92,.4); color: #ffc9c9; }
+  #nav {
+    flex: 1 1 220px; min-width: 140px; font: inherit; color: var(--text);
+    background: #0f1420; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px;
+  }
+  #nav:focus { outline: none; border-color: var(--accent); }
+  .spacer { flex: 1 1 auto; }
+  @media (max-width: 640px) {
+    #title { font-size: 13px; }
+    footer { gap: 6px; }
+    button { padding: 7px 9px; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <span id="dot" class="dot"></span>
+    <div id="meta">
+      <div id="title">Chrome stream</div>
+      <div id="url">connecting…</div>
+    </div>
+    <span id="badge">IDLE</span>
+  </header>
+
+  <div id="cpbanner" title="Browser control-plane status">
+    <span id="cp_state">RUNNING</span>
+    <span id="cp_mode" title="Session mode">AUTONOMOUS</span>
+    <span id="cp_reason"></span>
+    <span id="cp_domain"></span>
+    <span id="cp_msg"></span>
+  </div>
+
+  <div id="cp_card" title="Co-Pilot proposal awaiting decision">
+    <div id="cp_card_head">
+      <span id="cp_card_title">CO-PILOT PROPOSAL</span>
+      <span id="cp_card_action"></span>
+      <span id="cp_card_target"></span>
+      <span id="cp_card_domain"></span>
+    </div>
+    <div id="cp_card_reason"></div>
+    <div id="cp_card_body">
+      <img id="cp_card_shot" alt="proposed action highlight">
+      <div id="cp_card_actions">
+        <button id="cp_card_approve" class="primary" title="Approve and execute this exact action">Approve &amp; Execute</button>
+        <button id="cp_card_reject" class="danger" title="Reject and block this action">Reject &amp; Block</button>
+        <span id="cp_card_msg"></span>
+      </div>
+    </div>
+  </div>
+
+  <div id="stage">
+    <img id="screen" alt="live browser" tabindex="0">
+    <div id="hint">Waiting for the first frame…</div>
+  </div>
+
+  <footer>
+    <button id="back" title="Back">←</button>
+    <button id="fwd" title="Forward">→</button>
+    <button id="reload" title="Reload">⟳</button>
+    <input id="nav" placeholder="Open URL…" autocomplete="off" spellcheck="false">
+    <button id="go">Go</button>
+    <span class="spacer"></span>
+    <button id="kb" title="Toggle keyboard input">⌨</button>
+    <button id="mobile" title="Toggle mobile viewport">📱</button>
+    <button id="ai" class="primary" title="Hand control to the agent">Let AI take over</button>
+    <button id="resume" title="Take control back from the agent">Resume me</button>
+    <button id="save" title="Save cookies/profile now">Save</button>
+    <button id="stop" class="danger" title="End the live session">Stop</button>
+    <span class="spacer"></span>
+    <button id="cp_pause" class="danger" title="Pause the agent and take control">Pause / Take Control</button>
+    <button id="cp_resume_trust" class="primary" title="Resume the agent and trust the current domain">Resume &amp; Trust Domain</button>
+    <button id="cp_resume_only" title="Resume the agent without trusting a new domain">Resume Only</button>
+  </footer>
+</div>
+<script src="/stream.js"></script>
+</body>
+</html>

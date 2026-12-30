@@ -1,0 +1,608 @@
+name: Browser Live (Side A)
+
+# BROWSER_LIVE Side A: a real visible Chrome on a virtual X display, reachable
+# by a human through the CDP screencast stream (plain HTML/JS over WebSocket),
+# drivable by an agent through the Playwright MCP.
+# The encrypted profile is restored at boot and pushed back on the way out.
+#
+# Step 1 (7a/7c/7e): loopback Browser Control-Plane on 127.0.0.1:6081 with
+# per-profile domain policy + local JSONL audit; one packed audit tarball is
+# uploaded to browser_audits and reported as a single BROWSER_AUDIT event.
+# Step 4: the same BROWSER_AUDIT carries 3-tier ladder counters and learned
+# guidance updates; runtime site guidance lives inside the restored profile.
+#
+# Contract with artgen-gateway/api/dispatch.js: these exact five inputs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: Optional task id
+        required: false
+        default: ''
+        type: string
+      prompt:
+        description: Browser task for the agent, or "manual" to just keep the desktop alive
+        required: false
+        default: 'manual'
+        type: string
+      profile_name:
+        description: Name of the saved Chrome profile to restore and save
+        required: false
+        default: 'default'
+        type: string
+      session_mode:
+        description: Session control mode (autonomous | co-pilot | manual)
+        required: false
+        default: 'autonomous'
+        type: string
+      allowed_domains:
+        description: Optional comma-separated domain allowlist (^[a-z0-9.,*-]{0,500}$)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: BROWSER_LIVE
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+      APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+      RUN_ID: ${{ github.run_id }}
+      TASK_ID: ${{ inputs.task_id }}
+      PROMPT: ${{ inputs.prompt }}
+      PROFILE_INPUT: ${{ inputs.profile_name }}
+      SESSION_MODE_INPUT: ${{ inputs.session_mode }}
+      ALLOWED_DOMAINS_INPUT: ${{ inputs.allowed_domains }}
+      BROWSER_START_URL: ${{ vars.BROWSER_START_URL || 'https://www.google.com/' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Disk clean
+        run: bash src/disk_clean.sh
+
+      - name: Bootstrap
+        id: bootstrap
+        run: |
+          set -euo pipefail
+
+          PROFILE="$(printf '%s' "${PROFILE_INPUT:-default}" | tr -cd 'A-Za-z0-9_-' | cut -c1-40)"
+          [ -n "$PROFILE" ] || PROFILE="default"
+          echo "PROFILE_NAME=$PROFILE" >> "$GITHUB_ENV"
+
+          SESSION_MODE="$(printf '%s' "${SESSION_MODE_INPUT:-autonomous}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+          case "$SESSION_MODE" in
+            autonomous|manual) ;;
+            copilot|co-pilot) SESSION_MODE="co-pilot" ;;
+            *) SESSION_MODE="autonomous" ;;
+          esac
+
+          # Manual intent is authoritative for both the workflow gates and the
+          # browser control plane: a manual dispatch OR a prompt that declares
+          # manual mode (e.g. "manual ...", "MODE: manual", "mode=manual")
+          # must never launch the agent or tear the desktop down early.
+          MANUAL_INTENT="$(SESSION_MODE="$SESSION_MODE" PROMPT="${PROMPT:-}" python3 - <<'PY'
+          import os, re
+
+          mode = os.environ.get("SESSION_MODE", "").strip().lower()
+          prompt = os.environ.get("PROMPT", "") or ""
+          lines = prompt.splitlines()
+          first = lines[0].strip().lower() if lines else ""
+          manual = mode == "manual"
+          if not manual and first:
+              if first == "manual" or re.match(r"^manual\b", first):
+                  manual = True
+          if not manual and prompt:
+              if re.search(r"(?im)\b(?:session[_ -]?mode|mode)\b\s*(?::|=|is)?\s*manual\b", prompt):
+                  manual = True
+              elif re.search(r"(?im)\bmanual\s+mode\b", prompt):
+                  manual = True
+              elif any(line.strip().lower() == "manual" for line in lines):
+                  manual = True
+          print("true" if manual else "false")
+          PY
+          )"
+          if [ "$MANUAL_INTENT" = "true" ]; then
+            SESSION_MODE="manual"
+          fi
+
+          echo "SESSION_MODE=$SESSION_MODE" >> "$GITHUB_ENV"
+          echo "MANUAL_INTENT=$MANUAL_INTENT" >> "$GITHUB_ENV"
+          {
+            echo "session_mode=$SESSION_MODE"
+            echo "manual_intent=$MANUAL_INTENT"
+          } >> "$GITHUB_OUTPUT"
+
+          ALLOWED_DOMAINS="$(printf '%s' "${ALLOWED_DOMAINS_INPUT:-}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9.,*-' | cut -c1-500)"
+          echo "ALLOWED_DOMAINS=$ALLOWED_DOMAINS" >> "$GITHUB_ENV"
+
+          AUDIT_TASK="$(printf '%s' "${TASK_ID:-}" | tr -cd 'A-Za-z0-9_-' | cut -c1-60)"
+          if [ -z "$AUDIT_TASK" ]; then
+            AUDIT_TASK="$(printf '%s' "${RUN_ID:-manual}" | tr -cd 'A-Za-z0-9_-' | cut -c1-60)"
+          fi
+          [ -n "$AUDIT_TASK" ] || AUDIT_TASK="manual"
+          echo "BROWSER_AUDIT_TASK=$AUDIT_TASK" >> "$GITHUB_ENV"
+
+          rm -f /tmp/takeover.flag /tmp/takeover.done /tmp/artgen_stop_requested /tmp/artgen_diag.json
+          rm -f /tmp/ai_state.txt /tmp/ai_go.flag /tmp/stream.token /tmp/cf_stream.url
+          rm -f /tmp/cp.token /tmp/cp_session.json /tmp/control_plane.pid /tmp/control_plane.log
+          rm -rf "/tmp/browser_audit_${AUDIT_TASK}"
+          mkdir -p /tmp/chrome-profile "/tmp/browser_audit_${AUDIT_TASK}"
+          chmod 700 /tmp/chrome-profile "/tmp/browser_audit_${AUDIT_TASK}"
+          rm -f /tmp/prof.enc /tmp/prof.tar.gz
+
+          echo "BOOTSTRAP_OK profile=$PROFILE mode=$SESSION_MODE audit_task=$AUDIT_TASK"
+
+      - name: Browser boot
+        run: |
+          set -euo pipefail
+          bash src/browser_boot.sh
+
+      - name: Stream tunnel
+        run: |
+          set -euo pipefail
+          bash src/tunnel_mgr.sh start stream 6080
+
+          BASE_URL="$(cat /tmp/cf_stream.url)"
+          HOST="${BASE_URL#https://}"
+          STREAM_TOKEN="$(cat /tmp/stream.token)"
+          UI_URL="${BASE_URL}/?t=${STREAM_TOKEN}"
+          WS_URL="wss://${HOST}/ws?t=${STREAM_TOKEN}"
+          echo "::add-mask::${BASE_URL}"
+          echo "::add-mask::${STREAM_TOKEN}"
+          echo "::add-mask::${UI_URL}"
+          echo "::add-mask::${WS_URL}"
+          {
+            echo "UI_URL=${UI_URL}"
+            echo "WS_URL=${WS_URL}"
+          } >> "$GITHUB_ENV"
+
+          # Wait until cloudflared reports a live edge connection before probing;
+          # the URL appears in the log ~seconds before the tunnel is usable.
+          EDGE=0
+          for _ in $(seq 1 40); do
+            if grep -q "Registered tunnel connection" /tmp/cf_stream.log 2>/dev/null; then
+              EDGE=1
+              break
+            fi
+            sleep 1
+          done
+          [ "$EDGE" = "1" ] || { echo "STREAM_TUNNEL_FAIL no edge connection"; exit 1; }
+
+          CPID="$(cat /tmp/cf_stream.pid 2>/dev/null || true)"
+          if [ -z "$CPID" ] || ! kill -0 "$CPID" 2>/dev/null; then
+            echo "STREAM_TUNNEL_FAIL cloudflared not running"
+            exit 1
+          fi
+
+          # The runner's own egress sometimes cannot hairpin back to its quick
+          # tunnel (DNS/NAT), so this probe is advisory only; the tunnel process
+          # and its registered edge connection are the hard gate above.
+          CODE=""
+          for attempt in 1 2 3; do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${BASE_URL}/health" || true)"
+            [ "$CODE" = "200" ] && break
+            echo "STREAM_TUNNEL_RETRY attempt=${attempt} health=${CODE}"
+            sleep 5
+          done
+          if [ "$CODE" = "200" ]; then
+            echo "STREAM_TUNNEL_UP"
+          else
+            echo "STREAM_TUNNEL_WARN: self-probe health=${CODE} (tunnel edge is up; external check pending)"
+          fi
+
+      - name: Announce session
+        run: |
+          set -euo pipefail
+          STREAM_TOKEN="$(cat /tmp/stream.token)"
+          UI_URL="${UI_URL:-}"
+          WS_URL="${WS_URL:-}"
+          if [ -z "$UI_URL" ]; then
+            BASE_URL="$(cat /tmp/cf_stream.url)"
+            HOST="${BASE_URL#https://}"
+            UI_URL="${BASE_URL}/?t=${STREAM_TOKEN}"
+            WS_URL="wss://${HOST}/ws?t=${STREAM_TOKEN}"
+          fi
+          echo "::add-mask::$UI_URL"
+          echo "::add-mask::$WS_URL"
+          echo "::add-mask::$STREAM_TOKEN"
+
+          SESSION_JSON="$(UI_URL="$UI_URL" WS_URL="$WS_URL" STREAM_TOKEN="$STREAM_TOKEN" \
+                          SESSION_MODE="${SESSION_MODE:-autonomous}" \
+                          ALLOWED_DOMAINS="${ALLOWED_DOMAINS:-}" \
+                          python3 - <<'PY'
+          import json, os
+          body = {
+              "event_type": "SESSION_READY",
+              "mode": "BROWSER_LIVE",
+              "run_id": os.environ["RUN_ID"],
+              "tunnel_url": os.environ["UI_URL"],
+              "ws_url": os.environ["WS_URL"],
+              "pin": os.environ["STREAM_TOKEN"],
+              "ttl_sec": 20400,
+              "ui": "chrome-cdp",
+              "profile_name": os.environ.get("PROFILE_NAME", "default"),
+              "session_mode": os.environ.get("SESSION_MODE", "autonomous"),
+              "allowed_domains": os.environ.get("ALLOWED_DOMAINS", ""),
+              "paused": False,
+          }
+          # Only carried when a Task_Queue row exists, so the brain can attach
+          # the live link to that task's Calendar/Task notification.
+          task_id = (os.environ.get("TASK_ID") or "").strip()
+          if task_id:
+              body["task_id"] = task_id
+          print(json.dumps(body))
+          PY
+          )"
+
+          bash src/callback.sh post "$SESSION_JSON"
+          echo "SESSION_ANNOUNCED"
+
+      - name: Arm watchdog
+        run: |
+          set -euo pipefail
+          # Step 2 bounded TTL: ttl_sec=20400 is honored even during pause /
+          # HUMAN_TAKEOVER; human takeover never extends or resets the watchdog.
+          nohup bash src/watchdog.sh 20400 "$RUN_ID" "bash src/browser_save.sh" \
+            >/tmp/watchdog.log 2>&1 &
+          nohup bash src/supervisor.sh browser "$RUN_ID" >/tmp/supervisor.log 2>&1 &
+          sleep 1
+          echo "WATCHDOG_ARMED"
+          echo "SUPERVISOR_STARTED mode=browser"
+
+      - name: Run browser agent
+        if: steps.bootstrap.outputs.manual_intent != 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL: 'opencode/deepseek-v4.1-flash-free'
+        run: |
+          set -uo pipefail
+
+          set_state() { printf '%s\n' "$1" > /tmp/ai_state.txt; }
+
+          # Hand-off window: the human watching the stream can grab the wheel
+          # (badge shows COUNTDOWN) or press "Let AI take over" to start early.
+          set_state COUNTDOWN
+          echo "AI_STATE: COUNTDOWN (25s hand-off window)"
+          for _ in $(seq 1 25); do
+            [ -f /tmp/ai_go.flag ] && break
+            [ -f /tmp/takeover.flag ] && break
+            [ -f /tmp/artgen_stop_requested ] && break
+            sleep 1
+          done
+          rm -f /tmp/ai_go.flag /tmp/takeover.done
+          set_state AI_RUNNING
+          echo "AI_STATE: AI_RUNNING"
+
+          mkdir -p /tmp/browser_work
+          git -C /tmp/browser_work init -q >/dev/null 2>&1 || true
+          mkdir -p /tmp/browser_work/.opencode/skills
+          cp -a skills/browser-agent /tmp/browser_work/.opencode/skills/ || true
+
+          cat > /tmp/browser_work/opencode.json <<'JSON'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "mcp": {
+              "servers": {
+                "playwright": {
+                  "type": "local",
+                  "command": [
+                    "npx",
+                    "-y",
+                    "@playwright/mcp@latest",
+                    "--cdp-endpoint",
+                    "http://127.0.0.1:9222"
+                  ],
+                  "enabled": true
+                }
+              }
+            }
+          }
+          JSON
+
+          export PATH="$HOME/.opencode/bin:$PATH"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          OK=0
+          for attempt in 1 2 3; do
+            echo "OPENCODE_INSTALL attempt ${attempt}/3"
+            if curl -fsSL --max-time 180 https://opencode.ai/v2/install | bash >/tmp/opencode_install.log 2>&1; then
+              if [ -x "$HOME/.opencode/bin/opencode" ] && "$HOME/.opencode/bin/opencode" --version >/dev/null 2>&1; then
+                OK=1
+                break
+              fi
+              echo "OPENCODE_INSTALL attempt ${attempt}: binary not runnable"
+            else
+              echo "OPENCODE_INSTALL attempt ${attempt}: installer exited non-zero"
+            fi
+            tail -n 20 /tmp/opencode_install.log 2>/dev/null || true
+            sleep 5
+          done
+
+          if [ "$OK" -ne 1 ]; then
+            echo "AGENT_RUN_FAIL: opencode missing"
+            tail -n 40 /tmp/opencode_install.log 2>/dev/null || true
+            exit 1
+          fi
+          echo "OPENCODE_INSTALL_OK version=$("$HOME/.opencode/bin/opencode" --version 2>&1 | head -n 1)"
+
+          PROMPT_TEXT="Use the browser-agent skill. The playwright MCP server is already attached to the visible Chrome over CDP; never launch another browser. Task: ${PROMPT}"
+          if [ "${SESSION_MODE:-autonomous}" = "co-pilot" ]; then
+            COPILOT_GUIDE="$(cat skills/browser-agent/system_prompts/04_COPILOT_PROPOSAL_SYSTEM_PROMPT.md 2>/dev/null || true)"
+            if [ -n "$COPILOT_GUIDE" ]; then
+              PROMPT_TEXT="$(printf '%s\n\n%s\n%s\n%s' "$PROMPT_TEXT" "## Co-Pilot Session Mode (active)" "session_mode=co-pilot. Sensitive actions must be proposed via POST /cp/action and approved in the Co-Pilot Proposal Card before execution; routine actions run normally. Follow this directive:" "$COPILOT_GUIDE")"
+            fi
+          fi
+
+          RC=0
+          printf '%s' "$PROMPT_TEXT" > /tmp/browser_prompt.txt
+          # retry_agent.sh retries transient 429/502/503/timeouts and switches to
+          # the fallback free model; the Playwright MCP config is passed through.
+          OPENCODE_BIN="$HOME/.opencode/bin/opencode" bash src/retry_agent.sh \
+            --stage browser_agent --prompt /tmp/browser_prompt.txt --dir /tmp/browser_work \
+            --timeout "${BROWSER_AGENT_TIMEOUT:-}" --model "$MODEL" \
+            --fallback "${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}" \
+            --log /tmp/browser_agent.log --side /tmp/artgen_diag.stage \
+            --config /tmp/browser_work/opencode.json || RC=$?
+
+          # shellcheck disable=SC1090
+          [ -s /tmp/artgen_diag.stage ] && . /tmp/artgen_diag.stage
+          echo "AGENT_RUN_DONE exit=$RC code=${DIAG_CODE:-ERR_UNKNOWN} attempts=${DIAG_ATTEMPTS:-1} model=${DIAG_MODEL:-$MODEL} log_lines=$(wc -l < /tmp/browser_agent.log 2>/dev/null || echo 0)"
+
+          # DONE badge + short hold so the human can see the final page and grab
+          # the wheel for a follow-up before cleanup tears the session down.
+          set_state DONE
+          echo "AI_STATE: DONE (60s hold)"
+          for _ in $(seq 1 60); do
+            [ -f /tmp/artgen_stop_requested ] && break
+            sleep 1
+          done
+
+          [ "$RC" -eq 0 ]
+
+      - name: Browser evidence
+        if: always() && steps.bootstrap.outputs.manual_intent != 'true'
+        run: |
+          set -uo pipefail
+          python3 - <<'PY' || echo "BROWSER_PAGE: unavailable"
+          import json, urllib.request
+          from urllib.parse import urlsplit
+
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=10) as fh:
+                  targets = json.load(fh)
+          except Exception:
+              print("BROWSER_PAGE: unavailable")
+              raise SystemExit(0)
+
+          pages = [t for t in targets if t.get("type") == "page"]
+          if not pages:
+              print("BROWSER_PAGE: no page target")
+              raise SystemExit(0)
+
+          # Query strings can carry tokens; only scheme/host/path are reported.
+          for t in pages:
+              parts = urlsplit(t.get("url") or "")
+              safe = "{}://{}{}".format(parts.scheme, parts.netloc, parts.path) if parts.scheme else ""
+              print("BROWSER_PAGE: title=%r url=%s" % (t.get("title") or "", safe or "about:blank"))
+          PY
+          echo "--- browser_agent.log (tail 20) ---"
+          tail -20 /tmp/browser_agent.log 2>/dev/null || true
+
+      - name: Stream evidence
+        if: always()
+        run: |
+          set -uo pipefail
+          python3 - <<'PY' || echo "STREAM_EVIDENCE: unavailable"
+          import json, urllib.request
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:6080/health", timeout=10) as fh:
+                  data = json.load(fh)
+          except Exception:
+              print("STREAM_EVIDENCE: unavailable")
+              raise SystemExit(0)
+          print("STREAM_HEALTH: ok=%s mode=%s cdp=%s frames=%s" % (
+              data.get("ok"), data.get("mode"), data.get("cdp"), data.get("frames")))
+          PY
+          echo "--- chrome_ui.log (tail 10) ---"
+          tail -10 /tmp/chrome_ui.log 2>/dev/null || true
+
+      - name: Keepalive
+        if: steps.bootstrap.outputs.manual_intent == 'true'
+        run: |
+          set -uo pipefail
+          while [ ! -f /tmp/artgen_stop_requested ]; do
+            sleep 5
+          done
+          echo "STOP_REQUESTED"
+
+      - name: Session cleanup
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -uo pipefail
+
+          echo "--- artgen_diag.json ---"
+          cat /tmp/artgen_diag.json 2>/dev/null || echo "SUPERVISOR_DIAG_MISSING"
+          echo "--- supervisor.log (tail 15) ---"
+          tail -15 /tmp/supervisor.log 2>/dev/null || true
+
+          bash src/browser_save.sh || true
+
+          bash src/tunnel_mgr.sh stop stream || true
+
+          DISPLAY=:99 xdotool key --clearmodifiers alt+F4 2>/dev/null || true
+          CP_PID="$(cat /tmp/control_plane.pid 2>/dev/null || true)"
+          if [ -n "$CP_PID" ]; then
+            kill "$CP_PID" 2>/dev/null || true
+          fi
+          pkill -f 'chrome_ui.py' 2>/dev/null || true
+          pkill -f 'remote-debugging-port=9222' 2>/dev/null || true
+          pkill -x Xvfb 2>/dev/null || true
+
+          # Step 1 (7e): pack the local audit trail into one tarball, upload it
+          # to ARTGEN_BROWSER_OS/03_AUDITS (browser_audits workspace), and report a single BROWSER_AUDIT
+          # event (zero per-action Brain POSTs happened during the session).
+          AUDIT_TASK="${BROWSER_AUDIT_TASK:-manual}"
+          AUDIT_DIR="/tmp/browser_audit_${AUDIT_TASK}"
+          AUDIT_OUT="/tmp/${AUDIT_TASK}_browser_audit.tar.gz"
+          rm -f "$AUDIT_OUT"
+          python3 src/control_plane.py pack "$AUDIT_DIR" "$AUDIT_OUT" \
+            > /tmp/audit_pack.json 2>/tmp/audit_pack.err || true
+          AUDIT_PACK_JSON="$(cat /tmp/audit_pack.json 2>/dev/null || echo '{}')"
+          AUDIT_VISITED="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(",".join(d.get("visited_domains") or []) if isinstance(d, dict) else "")' 2>/dev/null || true)"
+          AUDIT_BLOCKED="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(",".join(d.get("blocked_domains") or []) if isinstance(d, dict) else "")' 2>/dev/null || true)"
+          AUDIT_SUMMARY="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(str(d.get("summary") or "")[:300] if isinstance(d, dict) else "")' 2>/dev/null || true)"
+          AUDIT_TIER1="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("tier1_hits") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_TIER2="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("tier2_hits") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_TIER3="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("tier3_hits") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_LADDER_FAIL="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("ladder_failures") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_GUIDANCE_JSON="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(json.dumps(d.get("guidance_updates") or [] if isinstance(d, dict) else []))' 2>/dev/null || echo '[]')"
+          AUDIT_PROPS_TOTAL="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("proposals_total") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_PROPS_APPROVED="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("proposals_approved") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_PROPS_REJECTED="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("proposals_rejected") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_PROP_PENDING="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print("true" if isinstance(d, dict) and d.get("proposal_pending") else "false")' 2>/dev/null || echo false)"
+
+          AUDIT_FILE_ID=""
+          if [ -s "$AUDIT_OUT" ]; then
+            AUDIT_UP_OUT="$(bash src/callback.sh upload browser_audits "$AUDIT_OUT" \
+              "${AUDIT_TASK}_browser_audit.tar.gz" application/gzip 2>&1 || true)"
+            printf '%s\n' "$AUDIT_UP_OUT" | grep -E '^(DRIVE_FILE_ID=|DRIVE_UPLOADED:|UPLOAD_ERROR)' || true
+            AUDIT_FILE_ID="$(printf '%s\n' "$AUDIT_UP_OUT" | sed -n 's/^DRIVE_FILE_ID=//p' | head -n1)"
+          else
+            echo "AUDIT_PACK_MISSING: ${AUDIT_DIR}"
+          fi
+
+          AUDIT_STATUS="DONE"
+          if [ "${JOB_STATUS:-}" != "success" ]; then
+            AUDIT_STATUS="FAILED"
+          fi
+          AUDIT_JSON="$(AUDIT_TASK="$AUDIT_TASK" AUDIT_VISITED="$AUDIT_VISITED" \
+            AUDIT_BLOCKED="$AUDIT_BLOCKED" AUDIT_SUMMARY="$AUDIT_SUMMARY" \
+            AUDIT_TIER1="$AUDIT_TIER1" AUDIT_TIER2="$AUDIT_TIER2" \
+            AUDIT_TIER3="$AUDIT_TIER3" AUDIT_LADDER_FAIL="$AUDIT_LADDER_FAIL" \
+            AUDIT_GUIDANCE_JSON="$AUDIT_GUIDANCE_JSON" \
+            AUDIT_PROPS_TOTAL="$AUDIT_PROPS_TOTAL" \
+            AUDIT_PROPS_APPROVED="$AUDIT_PROPS_APPROVED" \
+            AUDIT_PROPS_REJECTED="$AUDIT_PROPS_REJECTED" \
+            AUDIT_PROP_PENDING="$AUDIT_PROP_PENDING" \
+            AUDIT_FILE_ID="$AUDIT_FILE_ID" AUDIT_STATUS="$AUDIT_STATUS" \
+            python3 - <<'PY'
+          import json, os
+
+          def split(value):
+              return [item for item in str(value or "").split(",") if item]
+
+          def count(name):
+              try:
+                  return max(0, int(str(os.environ.get(name) or "0").strip() or "0"))
+              except ValueError:
+                  return 0
+
+          def labels():
+              try:
+                  parsed = json.loads(os.environ.get("AUDIT_GUIDANCE_JSON") or "[]")
+              except Exception:
+                  parsed = []
+              if not isinstance(parsed, list):
+                  return []
+              out = []
+              for item in parsed:
+                  text = " ".join(str(item or "").split())[:120]
+                  if text and text not in out and len(out) < 20:
+                      out.append(text)
+              return out
+
+          file_id = os.environ.get("AUDIT_FILE_ID", "").strip()
+          task_id = (os.environ.get("TASK_ID") or "").strip() or os.environ.get("AUDIT_TASK", "manual")
+          body = {
+              "event_type": "BROWSER_AUDIT",
+              "task_id": task_id,
+              "run_id": os.environ.get("RUN_ID", ""),
+              "profile_name": os.environ.get("PROFILE_NAME", "default"),
+              "visited_domains": split(os.environ.get("AUDIT_VISITED")),
+              "blocked_domains": split(os.environ.get("AUDIT_BLOCKED")),
+              "tier1_hits": count("AUDIT_TIER1"),
+              "tier2_hits": count("AUDIT_TIER2"),
+              "tier3_hits": count("AUDIT_TIER3"),
+              "ladder_failures": count("AUDIT_LADDER_FAIL"),
+              "guidance_updates": labels(),
+              "proposals_total": count("AUDIT_PROPS_TOTAL"),
+              "proposals_approved": count("AUDIT_PROPS_APPROVED"),
+              "proposals_rejected": count("AUDIT_PROPS_REJECTED"),
+              "proposal_pending": str(os.environ.get("AUDIT_PROP_PENDING", "false")).lower() == "true",
+              "audit_file_id": file_id,
+              "audit_url": ("https://drive.google.com/file/d/%s/view" % file_id)
+                           if file_id and file_id != "unknown" else "",
+              "status": os.environ.get("AUDIT_STATUS", "DONE"),
+              "summary": str(os.environ.get("AUDIT_SUMMARY", ""))[:300],
+          }
+          print(json.dumps(body))
+          PY
+          )"
+          bash src/callback.sh post "$AUDIT_JSON" || true
+          echo "BROWSER_AUDIT_SENT status=${AUDIT_STATUS} visited=${#AUDIT_VISITED} bytes=$(wc -c < "$AUDIT_OUT" 2>/dev/null || echo 0)"
+
+          SESSION_JSON="$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "event_type": "SESSION_CLOSED",
+              "run_id": os.environ.get("RUN_ID", ""),
+              "force": True,
+              "status": "DONE",
+          }))
+          PY
+          )"
+
+          bash src/callback.sh post "$SESSION_JSON" || true
+          rm -f /tmp/cp.token /tmp/cp_session.json
+          echo "CLEANUP_DONE"
+
+          # Close the Task_Queue row, but only when the session was dispatched
+          # from the brain (task_id present). A manual session stopped by the
+          # user is not a failure.
+          if [ -z "${TASK_ID:-}" ]; then
+            echo "TASK_RESULT_SKIPPED: no task_id"
+            exit 0
+          fi
+
+          STATUS="OK"
+          if [ "${MANUAL_INTENT:-false}" != "true" ] && [ "${JOB_STATUS:-}" != "success" ]; then
+            STATUS="FAILED"
+          fi
+
+          RESULT_JSON="$(STATUS="$STATUS" python3 - <<'PY'
+          import json, os
+          prompt = os.environ.get("PROMPT") or "manual"
+          manual = str(os.environ.get("MANUAL_INTENT") or "").strip().lower() == "true"
+          if not prompt:
+              prompt = "manual"
+          summary = "BROWSER_LIVE session closed (profile=%s, task=%s, job=%s)" % (
+              os.environ.get("PROFILE_NAME") or "default",
+              "manual" if manual else "agent",
+              os.environ.get("JOB_STATUS") or "unknown",
+          )
+          print(json.dumps({
+              "event_type": "TASK_RESULT",
+              "task_id": os.environ.get("TASK_ID", ""),
+              # run_id lets the brain tie the verdict to the exact run, exactly
+              # like PREVIEW_APP/product-build, so a stale run cannot close a row.
+              "run_id": os.environ.get("RUN_ID", ""),
+              "mode": "BROWSER_LIVE",
+              "source": "browser-live",
+              "status": os.environ.get("STATUS", "OK"),
+              "summary": summary,
+              "run_url": "https://github.com/%s/actions/runs/%s" % (
+                  os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("RUN_ID", "")),
+          }))
+          PY
+          )"
+
+          bash src/callback.sh post "$RESULT_JSON" || true
+          echo "TASK_RESULT_SENT status=${STATUS}"

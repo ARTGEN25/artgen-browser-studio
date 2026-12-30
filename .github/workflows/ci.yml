@@ -1,0 +1,49 @@
+name: Browser Studio CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Browser Studio checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --upgrade pip aiohttp
+
+      - name: Bash syntax check
+        run: |
+          set -euo pipefail
+          for f in src/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Python compile check
+        run: |
+          set -euo pipefail
+          python3 -m py_compile src/*.py adapters/*.py tests/*.py
+
+      - name: Node syntax check for stream.js
+        run: node --check web/stream.js
+
+      - name: Run browser step tests
+        run: |
+          set -euo pipefail
+          for f in tests/test_browser_step*.py tests/test_adapters.py; do
+            echo "=== $f ==="
+            python3 "$f"
+          done
